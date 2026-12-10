@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
+
 export interface ExecResultLike {
   stdout: string
   stderr: string
@@ -25,6 +28,8 @@ export interface ChangedFile {
   status: "added" | "modified" | "deleted" | "renamed" | "untracked"
   binary: boolean
 }
+
+export const REVIEW_MARKER = "nit-review.json"
 
 const BASE_CANDIDATES = ["main", "master", "develop"]
 
@@ -59,9 +64,21 @@ export async function detectBaseRef(exec: Exec, override?: string): Promise<stri
   return null
 }
 
+function readReviewMarker(gitDir: string | null): RepoBasics | null {
+  if (!gitDir) return null
+  try {
+    const parsed = JSON.parse(readFileSync(join(gitDir, REVIEW_MARKER), "utf-8")) as Partial<RepoBasics>
+    return typeof parsed.root === "string" && typeof parsed.branch === "string" ? { root: parsed.root, branch: parsed.branch } : null
+  } catch {
+    return null
+  }
+}
+
 export async function getRepoBasics(exec: Exec): Promise<RepoBasics> {
   const root = await run(exec, ["rev-parse", "--show-toplevel"])
   if (!root) throw new Error("not inside a git repository")
+  const marker = readReviewMarker(await run(exec, ["rev-parse", "--absolute-git-dir"]))
+  if (marker) return marker
   const branch = (await run(exec, ["rev-parse", "--abbrev-ref", "HEAD"])) ?? "HEAD"
   return { root, branch }
 }
@@ -101,10 +118,10 @@ function parseStatusChar(raw: string): ChangedFile["status"] {
   return "modified"
 }
 
-export async function listChangedFiles(exec: Exec, diffBase: string): Promise<ChangedFile[]> {
+export async function listChangedFiles(exec: Exec, diffBase: string, head?: string): Promise<ChangedFile[]> {
   const files: ChangedFile[] = []
 
-  const tracked = await run(exec, ["diff", "--name-status", "-M", diffBase])
+  const tracked = await run(exec, ["diff", "--name-status", "-M", diffBase, ...(head ? [head] : [])])
   if (tracked) {
     for (const line of tracked.split("\n")) {
       if (!line.trim()) continue
@@ -119,7 +136,7 @@ export async function listChangedFiles(exec: Exec, diffBase: string): Promise<Ch
     }
   }
 
-  const untracked = await run(exec, ["ls-files", "--others", "--exclude-standard"])
+  const untracked = head ? null : await run(exec, ["ls-files", "--others", "--exclude-standard"])
   if (untracked) {
     for (const line of untracked.split("\n")) {
       if (!line.trim()) continue
@@ -136,6 +153,7 @@ export async function getFileDiff(
   diffBase: string,
   file: ChangedFile,
   contextLines = 5,
+  head?: string,
 ): Promise<string> {
   if (file.status === "untracked") {
     const result = await exec("git", [
@@ -154,6 +172,7 @@ export async function getFileDiff(
     "-M",
     `-U${contextLines}`,
     diffBase,
+    ...(head ? [head] : []),
     "--",
     ...(file.oldPath ? [file.oldPath, file.path] : [file.path]),
   ])

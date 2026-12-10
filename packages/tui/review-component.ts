@@ -3,16 +3,20 @@ import { Input, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui"
 import type { UiPrefs } from "../core/config.ts"
 import type { DiffLine, FileDiff } from "../core/diff.ts"
 import { anchorLine, fileDiffHash } from "../core/diff.ts"
-import type { ReviewState, Thread, ThreadKind } from "../core/threads.ts"
+import type { Audience, ReviewState, Thread, ThreadKind } from "../core/threads.ts"
 import {
   addThread,
+  AUDIENCE_LABEL,
   isQuestion,
   KIND_LABEL,
   openThreads,
+  openThreadsFor,
   removeThread,
   replyToThread,
   setStatus,
+  threadAudience,
   threadLocation,
+  toggleAudience,
   toggleKind,
 } from "../core/threads.ts"
 import type { Action, KeyMap } from "./keys.ts"
@@ -29,6 +33,8 @@ export interface ReviewComponentOptions {
   onChange: (deletedId?: string) => void
   /** Called with every open thread when the user sends. */
   onSend: (threads: Thread[]) => void
+  /** Remote reviews only: called with the open threads addressed to the author. */
+  onPost?: (threads: Thread[]) => void
   onClose: () => void
   /** Help-bar label for the send key, e.g. "send" inside an agent, "emit" for the standalone CLI. */
   sendLabel?: string
@@ -85,6 +91,7 @@ export class ReviewComponent implements Component, Focusable {
   private readonly state: ReviewState
   private readonly onChange: (deletedId?: string) => void
   private readonly onSend: (threads: Thread[]) => void
+  private readonly onPost?: (threads: Thread[]) => void
   private readonly onClose: () => void
   private readonly onPrefsChange?: (prefs: UiPrefs) => void
   private readonly sendLabel: string
@@ -98,6 +105,7 @@ export class ReviewComponent implements Component, Focusable {
   private input: Input | null = null
   private composeThread: Thread | null = null
   private composeKind: ThreadKind = "fix"
+  private composeAudience: Audience = "ai"
   private notice = ""
   /** Row index where a range selection started, or null. */
   private mark: number | null = null
@@ -125,6 +133,7 @@ export class ReviewComponent implements Component, Focusable {
     this.state = options.state
     this.onChange = options.onChange
     this.onSend = options.onSend
+    this.onPost = options.onPost
     this.onClose = options.onClose
     this.onPrefsChange = options.onPrefsChange
     this.sendLabel = options.sendLabel ?? "send"
@@ -408,12 +417,17 @@ export class ReviewComponent implements Component, Focusable {
   private startCompose(thread: Thread | null): void {
     this.composeThread = thread
     this.composeKind = thread?.kind ?? "fix"
+    this.composeAudience = thread ? threadAudience(thread) : "ai"
     this.mode = "compose"
     const input = new Input()
     input.focused = this.isFocused
     input.onSubmit = (value) => this.submitCompose(value)
     input.onEscape = () => this.cancelCompose()
     this.input = input
+  }
+
+  private threadMeta(): { kind: ThreadKind; audience?: Audience } {
+    return this.state.remote ? { kind: "question", audience: this.composeAudience } : { kind: this.composeKind }
   }
 
   private cancelCompose(): void {
@@ -432,7 +446,9 @@ export class ReviewComponent implements Component, Focusable {
 
     const reply = this.composeThread
     if (reply) {
-      if (reply.kind !== this.composeKind) toggleKind(reply)
+      if (this.state.remote) {
+        if (threadAudience(reply) !== this.composeAudience) toggleAudience(reply)
+      } else if (reply.kind !== this.composeKind) toggleKind(reply)
       replyToThread(reply, "user", text)
     } else {
       const row = this.currentRow()
@@ -441,7 +457,7 @@ export class ReviewComponent implements Component, Focusable {
       const single = this.markedRows()
       const only = single.length === 1 ? this.lineFor(single[0]!) : undefined
       if (range) {
-        addThread(this.state, { ...range, kind: this.composeKind, text })
+        addThread(this.state, { ...range, ...this.threadMeta(), text })
       } else if ((line || only) && row && row.kind !== "spacer") {
         const target = (only ?? line)!
         const anchor = anchorLine(target)
@@ -450,11 +466,11 @@ export class ReviewComponent implements Component, Focusable {
           line: anchor.line,
           side: anchor.side,
           anchorText: target.text,
-          kind: this.composeKind,
+          ...this.threadMeta(),
           text,
         })
       } else if (row?.kind === "file") {
-        addThread(this.state, { path: row.path, line: 0, side: "new", anchorText: "", kind: this.composeKind, text })
+        addThread(this.state, { path: row.path, line: 0, side: "new", anchorText: "", ...this.threadMeta(), text })
       }
     }
 
@@ -488,7 +504,8 @@ export class ReviewComponent implements Component, Focusable {
 
     if (this.mode === "compose") {
       if (this.keys.toggleType.some((binding) => matchesBinding(data, binding))) {
-        this.composeKind = this.composeKind === "fix" ? "question" : "fix"
+        if (this.state.remote) this.composeAudience = this.composeAudience === "ai" ? "author" : "ai"
+        else this.composeKind = this.composeKind === "fix" ? "question" : "fix"
       } else {
         this.input?.handleInput(data)
       }
@@ -596,7 +613,8 @@ export class ReviewComponent implements Component, Focusable {
       case "toggleType": {
         const thread = this.currentThread()
         if (!thread) return
-        toggleKind(thread)
+        if (this.state.remote) toggleAudience(thread)
+        else toggleKind(thread)
         this.onChange()
         return
       }
@@ -619,9 +637,19 @@ export class ReviewComponent implements Component, Focusable {
         return
       }
       case "send": {
-        const threads = openThreads(this.state)
-        if (threads.length === 0) this.notice = "no open comments"
+        const threads = this.state.remote ? openThreadsFor(this.state, "ai") : openThreads(this.state)
+        if (threads.length === 0) this.notice = this.state.remote ? "no open comments for the AI" : "no open comments"
         else this.onSend(threads)
+        return
+      }
+      case "post": {
+        if (!this.state.remote || !this.onPost) {
+          this.notice = "posting to the author is only for remote reviews"
+          return
+        }
+        const threads = openThreadsFor(this.state, "author")
+        if (threads.length === 0) this.notice = "no open comments for the author"
+        else this.onPost(threads)
         return
       }
       case "split":
@@ -652,6 +680,14 @@ export class ReviewComponent implements Component, Focusable {
 
   private kindColor(kind: ThreadKind): ThemeColor {
     return kind === "question" ? "mdLink" : "warning"
+  }
+
+  private threadColor(thread: Thread): ThemeColor {
+    return thread.audience === "author" ? "accent" : this.kindColor(thread.kind)
+  }
+
+  private threadLabel(thread: Thread): string {
+    return thread.audience ? AUDIENCE_LABEL[thread.audience] : KIND_LABEL[thread.kind]
   }
 
   private statusBadge(thread: Thread): string {
@@ -730,13 +766,13 @@ export class ReviewComponent implements Component, Focusable {
     const thread = row.thread
     const message = thread.messages[row.messageIndex]!
     const isFirst = row.messageIndex === 0
-    const bar = theme.fg(this.kindColor(thread.kind), "┃")
+    const bar = theme.fg(this.threadColor(thread), "┃")
     const indent = this.builtSplit && thread.side === "new" ? " ".repeat(Math.floor((width - 2) / 2) + 2) : "      "
     const prefix = `${marker}${indent}${bar} `
 
     const head = isFirst
-      ? `${theme.fg(this.kindColor(thread.kind), KIND_LABEL[thread.kind])} ${this.statusBadge(thread)} ${theme.fg("dim", threadLocation(thread))}`
-      : theme.fg("dim", message.role === "user" ? "reviewer" : "agent")
+      ? `${theme.fg(this.threadColor(thread), this.threadLabel(thread))} ${this.statusBadge(thread)} ${theme.fg("dim", threadLocation(thread))}`
+      : theme.fg("dim", message.role === "user" ? "reviewer" : message.role === "author" ? "author" : "agent")
 
     const lines = [truncateToWidth(`${prefix}${head}`, width)]
     for (const part of message.text.split("\n")) {
@@ -755,7 +791,7 @@ export class ReviewComponent implements Component, Focusable {
     const free = (action: Action) => (this.searchPattern ? this.keys[action].find((key) => !this.keys.searchNext.includes(key) && !this.keys.searchPrev.includes(key)) : undefined) ?? k(action)
     const match = this.searchPattern ? ` · ${k("searchNext")}/${k("searchPrev")} match` : ""
     const hunks = `${free("nextHunk")}/${free("prevHunk")} hunk${match}`
-    return ` ${k("down")}/${k("up")} move · ${hunks}${columns} · ${k("search")} search · ${k("comment")} comment · ${k("range")} range · ${k("reply")} reply · ${k("toggleType")} fix/question · ${k("resolve")} done · ${k("delete")} del · ${k("viewed")} viewed · ${k("split")} split · ${k("lineNumbers")} line #s · ${k("send")} ${this.sendLabel} all · ${k("quit")} quit`
+    return ` ${k("down")}/${k("up")} move · ${hunks}${columns} · ${k("search")} search · ${k("comment")} comment · ${k("range")} range · ${k("reply")} reply · ${k("toggleType")} ${this.state.remote ? "ai/author" : "fix/question"} · ${k("resolve")} done · ${k("delete")} del · ${k("viewed")} viewed · ${k("split")} split · ${k("lineNumbers")} line #s · ${this.state.remote ? `${k("send")} ${this.sendLabel} AI · ${k("post")} post author` : `${k("send")} ${this.sendLabel} all`} · ${k("quit")} quit`
   }
 
   render(width: number): string[] {
@@ -777,9 +813,13 @@ export class ReviewComponent implements Component, Focusable {
 
     const title = theme.bold(theme.fg("accent", " nit "))
     const done = (counts.resolved ?? 0) + (counts.answered ?? 0)
+    const remote = this.state.remote
+    const where = remote
+      ? `remote ${remote.ref} ← ${this.state.baseRef} @ ${remote.headSha.slice(0, 7)}${remote.movedFrom ? ` (moved from ${remote.movedFrom.slice(0, 7)})` : ""}`
+      : `${this.state.branch} ← ${this.state.baseRef}`
     const summary = theme.fg(
       "muted",
-      `${this.state.branch} ← ${this.state.baseRef} · ${viewed}/${this.files.length} viewed · ${counts.open ?? 0} open · ${questions} question(s) · ${done} done`,
+      `${where} · ${viewed}/${this.files.length} viewed · ${counts.open ?? 0} open · ${questions} question(s) · ${done} done`,
     )
     lines.push(truncateToWidth(`${title}${summary}`, width))
     lines.push(theme.fg("borderMuted", "─".repeat(Math.max(0, width))))
@@ -812,11 +852,17 @@ export class ReviewComponent implements Component, Focusable {
     }
 
     if (this.mode === "compose" && this.input) {
-      const kind = theme.bold(theme.fg(this.kindColor(this.composeKind), KIND_LABEL[this.composeKind]))
+      const remote = this.state.remote !== undefined
+      const kind = theme.bold(
+        remote
+          ? theme.fg(this.composeAudience === "author" ? "accent" : "mdLink", AUDIENCE_LABEL[this.composeAudience])
+          : theme.fg(this.kindColor(this.composeKind), KIND_LABEL[this.composeKind]),
+      )
       const what = this.composeThread ? "reply" : "comment"
+      const other = remote ? (this.composeAudience === "ai" ? "author" : "ai") : this.composeKind === "fix" ? "question" : "fix"
       lines.push(
         truncateToWidth(
-          ` ${kind} ${theme.fg("dim", `${what} · ${keyLabel(this.keys, "toggleType")} switch to ${this.composeKind === "fix" ? "question" : "fix"} · enter submit · esc cancel`)}`,
+          ` ${kind} ${theme.fg("dim", `${what} · ${keyLabel(this.keys, "toggleType")} switch to ${other} · enter submit · esc cancel`)}`,
           width,
         ),
       )

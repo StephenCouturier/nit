@@ -11,6 +11,7 @@ import { TtyTerminal } from "./tty-terminal.ts"
 export interface TuiResult {
   /** Open threads when the user sent, or empty when they quit without sending. */
   threads: Thread[]
+  action: "send" | "post"
   deleted: Set<string>
 }
 
@@ -27,12 +28,12 @@ export function runReviewTui(loaded: LoadedReview, options: { sendLabel?: string
 
   return new Promise((resolve) => {
     let finished = false
-    const finish = (threads: Thread[]) => {
+    const finish = (threads: Thread[], action: "send" | "post" = "send") => {
       if (finished) return
       finished = true
       tui.stop()
       terminal.close()
-      resolve({ threads, deleted })
+      resolve({ threads, action, deleted })
     }
 
     const component = new ReviewComponent({
@@ -50,6 +51,7 @@ export function runReviewTui(loaded: LoadedReview, options: { sendLabel?: string
         void saveState(loaded.file, loaded.state, deleted)
       },
       onSend: (threads) => finish(threads),
+      onPost: (threads) => finish(threads, "post"),
       onClose: () => finish([]),
     })
 

@@ -1,5 +1,5 @@
 import { cpSync, existsSync } from "node:fs"
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import type { FileDiff } from "./diff.ts"
@@ -7,7 +7,7 @@ import { findLineText } from "./diff.ts"
 import type { ReviewState, Thread } from "./threads.ts"
 import { createState, migrateThread } from "./threads.ts"
 
-function slugify(value: string): string {
+export function slugify(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "unnamed"
 }
 
@@ -38,6 +38,30 @@ export function statePath(repoRoot: string, branch: string, baseDir = dataDir())
 
 export function batchDir(repoRoot: string, branch: string, baseDir = dataDir()): string {
   return join(baseDir, slugify(repoRoot), slugify(branch), "batches")
+}
+
+export async function findThreadState(
+  repoRoot: string,
+  threadId: string,
+  baseDir = dataDir(),
+): Promise<{ state: ReviewState; file: string } | null> {
+  const dir = join(baseDir, slugify(repoRoot))
+  let names: string[]
+  try {
+    names = await readdir(dir)
+  } catch {
+    return null
+  }
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue
+    const file = join(dir, name)
+    const parsed = await readJson<ReviewState>(file)
+    if (parsed && Array.isArray(parsed.threads) && parsed.threads.some((thread) => thread.id === threadId)) {
+      parsed.threads.forEach(migrateThread)
+      return { state: parsed, file }
+    }
+  }
+  return null
 }
 
 /** Pre-standalone location, read once as a fallback so existing reviews carry over. */

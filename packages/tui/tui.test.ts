@@ -73,3 +73,44 @@ test("mouse wheel scrolls the viewport and drags the cursor along", () => {
   component.handleInput("\x1b[<0;1;1M")
   component.handleInput("\x1b[<0;1;1m")
 })
+
+test("in a remote review tab picks the audience, F sends the AI threads and P the author ones", () => {
+  const file = parseUnifiedDiff("@@ -1,2 +1,2 @@\n-a\n+A\n b\n", "f")
+  const state = createState("/repo", "remote/origin/x", "origin/main")
+  state.remote = { ref: "origin/x", headSha: "abcdef123", baseSha: "123456789" }
+  const sent: string[][] = []
+  const posted: string[][] = []
+  const tui = { terminal: { rows: 30 }, requestRender: () => {} } as unknown as TUI
+  const component = new ReviewComponent({
+    tui,
+    theme: loadTheme(undefined),
+    files: [file],
+    state,
+    onChange: () => {},
+    onSend: (threads) => sent.push(threads.map((thread) => thread.id)),
+    onPost: (threads) => posted.push(threads.map((thread) => thread.id)),
+    onClose: () => {},
+    chromeRows: 5,
+  })
+  const text = () => component.render(120).join("\n").replace(/\x1b\[[0-9;]*m/g, "")
+
+  component.handleInput("j")
+  component.handleInput("j")
+  component.handleInput("c")
+  for (const char of "ai q") component.handleInput(char)
+  component.handleInput("\r")
+  component.handleInput("c")
+  component.handleInput("\t")
+  for (const char of "author q") component.handleInput(char)
+  component.handleInput("\r")
+
+  assert.deepEqual(state.threads.map((thread) => thread.audience), ["ai", "author"])
+  assert.match(text(), /ASK AI/)
+  assert.match(text(), /ASK AUTHOR/)
+  assert.match(text(), /remote origin\/x ← origin\/main @ abcdef1/)
+
+  component.handleInput("F")
+  component.handleInput("P")
+  assert.deepEqual(sent, [[state.threads[0]!.id]])
+  assert.deepEqual(posted, [[state.threads[1]!.id]])
+})

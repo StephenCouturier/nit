@@ -4,12 +4,13 @@ import { loadConfig, loadTemplates } from "./config.ts"
 import type { FileDiff } from "./diff.ts"
 import type { Delivered, Handler } from "./handler.ts"
 import { parseUnifiedDiff } from "./diff.ts"
-import type { Exec, RepoBasics, ReviewScope } from "./git.ts"
+import type { ChangedFile, Exec, RepoBasics, ReviewScope } from "./git.ts"
 import { getFileDiff, getRepoBasics, getRepoInfo, listChangedFiles } from "./git.ts"
+import type { Templates } from "./config.ts"
 import type { DispatchPrompt, ReplyVia } from "./render.ts"
 import { buildDispatchPrompt, parseAgentSections } from "./render.ts"
-import { legacyStatePath, loadState, reanchorThreads, saveState, statePath } from "./store.ts"
-import type { ReplyStatus, ReviewState, Thread } from "./threads.ts"
+import { findThreadState, legacyStatePath, loadState, reanchorThreads, saveState, statePath } from "./store.ts"
+import type { RemoteReview, ReplyStatus, ReviewState, Thread } from "./threads.ts"
 import { applyAgentReply, dispatchStatus, isInFlight, setStatus } from "./threads.ts"
 
 /** Host-specific knobs. `legacyAgentDir` lets the pi host pick up reviews saved before the standalone store. */
@@ -30,30 +31,52 @@ function stateFiles(repo: RepoBasics, host: HostOptions): { file: string; legacy
   }
 }
 
+export interface ReviewSource {
+  root: string
+  key: string
+  label: string
+  remote?: RemoteReview
+  changed: ChangedFile[]
+  diff(entry: ChangedFile): Promise<string>
+}
+
+export async function loadReviewFrom(source: ReviewSource, host: HostOptions = {}): Promise<LoadedReview> {
+  const files: FileDiff[] = []
+  for (const entry of source.changed) {
+    files.push(parseUnifiedDiff(await source.diff(entry), entry.path, entry.oldPath))
+  }
+
+  const { file, legacy } = stateFiles({ root: source.root, branch: source.key }, host)
+  const state = await loadState(file, source.root, source.key, source.label, legacy)
+  state.repo = source.root
+  state.branch = source.key
+  if (source.remote) {
+    const previous = state.remote?.headSha
+    state.remote = { ...source.remote, ...(previous && previous !== source.remote.headSha ? { movedFrom: previous } : {}) }
+  }
+
+  reanchorThreads(state, new Map(files.map((entry) => [entry.path, entry])))
+  await saveState(file, state)
+
+  return { state, files, file }
+}
+
 export async function loadReview(
   exec: Exec,
   args: { scope: ReviewScope; baseOverride?: string },
   host: HostOptions = {},
 ): Promise<LoadedReview> {
   const repo = await getRepoInfo(exec, args)
-  const changed = await listChangedFiles(exec, repo.diffBase)
-
-  const files: FileDiff[] = []
-  for (const entry of changed) {
-    const raw = await getFileDiff(exec, repo.diffBase, entry)
-    files.push(parseUnifiedDiff(raw, entry.path, entry.oldPath))
-  }
-
-  const label = repo.scope === "local" ? "HEAD (local changes)" : repo.baseRef
-  const { file, legacy } = stateFiles(repo, host)
-  const state = await loadState(file, repo.root, repo.branch, label, legacy)
-  state.repo = repo.root
-  state.branch = repo.branch
-
-  reanchorThreads(state, new Map(files.map((entry) => [entry.path, entry])))
-  await saveState(file, state)
-
-  return { state, files, file }
+  return loadReviewFrom(
+    {
+      root: repo.root,
+      key: repo.branch,
+      label: repo.scope === "local" ? "HEAD (local changes)" : repo.baseRef,
+      changed: await listChangedFiles(exec, repo.diffBase),
+      diff: (entry) => getFileDiff(exec, repo.diffBase, entry),
+    },
+    host,
+  )
 }
 
 /** Current branch state without computing the diff (for CLI/MCP replies). */
@@ -77,7 +100,14 @@ export async function dispatchThreads(
   exec: Exec,
   loaded: { state: ReviewState; file: string; files?: FileDiff[] },
   threads: Thread[],
-  options: { transport: string; replyVia: ReplyVia; deleted?: Iterable<string>; nitCommand?: string },
+  options: {
+    transport: string
+    replyVia: ReplyVia
+    deleted?: Iterable<string>
+    nitCommand?: string
+    templates?: Templates
+    head?: string
+  },
 ): Promise<Dispatched> {
   for (const thread of threads) setStatus(thread, dispatchStatus(thread))
   await saveState(loaded.file, loaded.state, options.deleted)
@@ -85,18 +115,18 @@ export async function dispatchThreads(
   const config = loadConfig()
   const prompt = buildDispatchPrompt(threads, loaded.state.baseRef, {
     replyVia: options.replyVia,
-    templates: loadTemplates(),
+    templates: options.templates ?? loadTemplates(),
     context: config.context,
     branch: loaded.state.branch,
     nitCommand: options.nitCommand,
     files: loaded.files ? new Map(loaded.files.map((file) => [file.path, file])) : undefined,
   })
-  const head = await exec("git", ["rev-parse", "HEAD"])
+  const head = options.head ? undefined : await exec("git", ["rev-parse", "HEAD"])
   const batch = createBatch(loaded.state, threads, {
     transport: options.transport,
     replyVia: options.replyVia,
     prompt: prompt.text,
-    head: head.code === 0 ? head.stdout.trim() : undefined,
+    head: options.head ?? (head && head.code === 0 ? head.stdout.trim() : undefined),
   })
   await saveBatch(batch)
   return { batch, prompt }
@@ -113,13 +143,23 @@ export async function sendReview(
   loaded: { state: ReviewState; file: string; files?: FileDiff[] },
   threads: Thread[],
   handler: Handler,
-  options: { cwd: string; replyVia?: ReplyVia; deleted?: Iterable<string>; nitCommand?: string; host?: HostOptions },
+  options: {
+    cwd: string
+    replyVia?: ReplyVia
+    deleted?: Iterable<string>
+    nitCommand?: string
+    host?: HostOptions
+    templates?: Templates
+    head?: string
+  },
 ): Promise<Sent> {
   const dispatched = await dispatchThreads(exec, loaded, threads, {
     transport: handler.name,
     replyVia: options.replyVia ?? handler.replyVia,
     deleted: options.deleted,
     nitCommand: options.nitCommand,
+    templates: options.templates,
+    head: options.head,
   })
   const delivered = await handler.deliver({ prompt: dispatched.prompt.text, batch: dispatched.batch, cwd: options.cwd })
   const settled = delivered.finished
@@ -135,14 +175,21 @@ export async function replyToThreadById(
   text: string,
   options: { status?: ReplyStatus; source: "tool" | "cli"; host?: HostOptions },
 ): Promise<Thread> {
-  const { repo, state, file } = await loadBranchState(exec, options.host)
-  const thread = state.threads.find((entry) => entry.id === threadId)
+  const current = await loadBranchState(exec, options.host)
+  let { state, file } = current
+  const { repo } = current
+  let thread = state.threads.find((entry) => entry.id === threadId)
+  if (!thread) {
+    const found = await findThreadState(repo.root, threadId)
+    thread = found?.state.threads.find((entry) => entry.id === threadId)
+    if (found) ({ state, file } = found)
+  }
   if (!thread) throw new Error(`no thread ${threadId} on ${repo.branch}`)
 
   applyAgentReply(thread, text, options.status)
   await saveState(file, state)
 
-  const batch = findBatchForThread(await listBatches(repo.root, repo.branch), threadId)
+  const batch = findBatchForThread(await listBatches(repo.root, state.branch), threadId)
   if (batch) {
     recordResult(batch, { threadId, status: thread.status, reply: text, source: options.source })
     await saveBatch(batch)

@@ -104,7 +104,7 @@ function formatThread(thread: Thread, options: RenderOptions): string {
   const rest = thread.messages.slice(firstIndex + 1)
   for (const message of rest) {
     lines.push("")
-    lines.push(`> ${message.role === "user" ? "Reviewer" : "You"}: ${message.text.replace(/\n/g, "\n> ")}`)
+    lines.push(`> ${message.role === "user" ? "Reviewer" : message.role === "author" ? "Author" : "You"}: ${message.text.replace(/\n/g, "\n> ")}`)
   }
   return lines.join("\n")
 }

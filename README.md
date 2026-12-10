@@ -38,6 +38,22 @@ nit --branch            # the whole branch vs its auto-detected base (origin/HEA
 nit --base origin/dev   # the branch vs an explicit base (in pi: /nit origin/dev)
 ```
 
+### Reviewing someone else's branch
+
+```sh
+nit --remote origin/feature            # fetch it, diff against its PR base (else origin/HEAD, main, ...)
+nit --remote feature --base origin/dev # a bare name means origin/feature; --base overrides the base
+nit --remote origin/feature --no-fetch # use the cached ref
+nit prune                              # drop read-only worktrees of branches that no longer exist (--all: every one)
+```
+
+Your checkout is never touched: the diff is read from git objects. Each comment is either **ask AI** or **ask author** (`tab` switches).
+
+- `F` sends the AI comments to the handler. nit creates a detached, read-only worktree of the branch under its data dir and points the agent at it. The agent answers only and never edits. Replies work as usual (`nit reply`, MCP, sections).
+- `P` posts the author comments as one GitHub `COMMENT` review pinned to the reviewed commit, using `gh`. Lines GitHub can't anchor to go in the review body. Author replies are pulled back onto your threads each time you reopen the review. With no open PR, no `gh`, or a non-GitHub host, `P` exports markdown through `--copy`, `--out` or stdout instead.
+
+The header shows `remote origin/feature ← origin/main @ abc1234`, and `(moved from ...)` when the branch has changed since you last reviewed it. Threads are stored under `remote/<ref>` and re-anchor to the new commit. `nit popup --remote ...` and the `/nit` commands work too; pi support is not there yet.
+
 Comments are stored per branch, whatever the scope, so the full-branch review still shows comments you left on uncommitted changes.
 
 Every comment is either a **fix** (change the code) or a **question** (answer only, don't modify files). Press `tab` to switch between them. Fixes move `open → fixing → resolved` and questions move `open → asking → answered`. When you reopen nit after the agent's changes, threads are re-anchored to their new lines. A thread whose line is gone is flagged `moved`, and one the agent never replied to is flagged `check`.

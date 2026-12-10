@@ -14,6 +14,9 @@ import { openThreads, REPLY_STATUSES, threadLocation } from "../core/threads.ts"
 import { listHandlers, nitCommand, resolveHandler } from "../handlers/index.ts"
 import { stdout } from "../handlers/pipe.ts"
 import { INSTALLABLE, install } from "../handlers/install.ts"
+import { reviewRemote } from "../remote/index.ts"
+import { getRepoBasics } from "../core/git.ts"
+import { pruneWorktrees } from "../remote/worktree.ts"
 import { runMcpServer } from "./mcp.ts"
 import { popup } from "./popup.ts"
 
@@ -31,8 +34,14 @@ const USAGE = `nit [review] [--to <handler>] [--continue | --headless] [--branch
                                                 run the agent to completion and settle from its output
                          The default handler is "handler" in config.json, else stdout.
 
+                         --remote <ref> [--base <ref>] [--no-fetch]
+                         review someone else's branch (fetched, diffed against its PR base or
+                         --base) without touching your checkout. tab picks AI or author per
+                         comment; F sends the AI ones, P posts the author ones to the GitHub PR.
+
 nit <command>
 
+  prune [--all]          remove nit's read-only worktrees of remote branches that no longer exist (--all: every one)
   handlers               list handlers (built-in and from config.json) and whether they're installed
   install <agent> [--project] [--force]
                          add a /nit command to ${INSTALLABLE.join(", ")}
@@ -110,7 +119,29 @@ function report(sent: Sent): void {
   }
 }
 
+function exportHandler(args: string[]): Handler {
+  const out = flag(args, "--out", "-o")
+  const name = has(args, "--copy", "-c") ? "clipboard" : out ? "file" : "stdout"
+  return resolveHandler(name, { out })
+}
+
 async function review(args: string[]): Promise<void> {
+  const remoteRef = flag(args, "--remote")
+  if (remoteRef) {
+    const handler = chooseHandler(args)
+    await reviewRemote({
+      cwd: process.cwd(),
+      ref: remoteRef,
+      base: flag(args, "--base"),
+      fetch: !has(args, "--no-fetch"),
+      handler,
+      exportHandler: exportHandler(args),
+      replyVia: replyVia(args),
+      nitCommand: nitCommand(),
+      report,
+    })
+    return
+  }
   const exec = nodeExec(process.cwd())
   const base = flag(args, "--base")
   const scope = reviewScope(args, base)
@@ -272,6 +303,14 @@ async function main(argv: string[]): Promise<void> {
           `${batch.id}  ${when}  ${batch.status.padEnd(8)} ${batch.transport.padEnd(16)} ${batch.results.length}/${batch.threadIds.length} replied\n`,
         )
       }
+      return
+    }
+
+    case "prune": {
+      const { root } = await getRepoBasics(exec)
+      const removed = await pruneWorktrees(exec, root, { all: has(args, "--all") })
+      for (const entry of removed) process.stdout.write(`removed ${entry.path}\n`)
+      if (removed.length === 0) process.stdout.write("nothing to prune\n")
       return
     }
 

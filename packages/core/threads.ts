@@ -19,10 +19,18 @@ export type ThreadStatus =
 export const REPLY_STATUSES = ["resolved", "answered", "wontfix", "needs_info"] as const
 export type ReplyStatus = (typeof REPLY_STATUSES)[number]
 
+export type Audience = "ai" | "author"
+
+export const AUDIENCE_LABEL: Record<Audience, string> = {
+  ai: "ASK AI",
+  author: "ASK AUTHOR",
+}
+
 export interface ThreadMessage {
-  role: "user" | "agent"
+  role: "user" | "agent" | "author"
   text: string
   ts: number
+  githubId?: number
 }
 
 export interface Thread {
@@ -34,6 +42,8 @@ export interface Thread {
   side: "new" | "old"
   anchorText: string
   kind: ThreadKind
+  audience?: Audience
+  github?: { commentId: number }
   /** @deprecated legacy field from state files written before comment types replaced severities */
   severity?: LegacySeverity
   status: ThreadStatus
@@ -42,12 +52,21 @@ export interface Thread {
   updatedAt: number
 }
 
+export interface RemoteReview {
+  ref: string
+  headSha: string
+  baseSha: string
+  movedFrom?: string
+  pr?: { number: number; url: string; baseRefName: string; headSha: string }
+}
+
 export interface ReviewState {
   version: 1
   repo: string
   branch: string
   baseRef: string
   threads: Thread[]
+  remote?: RemoteReview
   /** Files marked viewed, keyed by path, with the diff hash they were viewed at. */
   viewed?: Record<string, string>
 }
@@ -87,6 +106,7 @@ export function addThread(
     side: "new" | "old"
     anchorText: string
     kind: ThreadKind
+    audience?: Audience
     text: string
   },
 ): Thread {
@@ -99,6 +119,7 @@ export function addThread(
     side: input.side,
     anchorText: input.anchorText,
     kind: input.kind,
+    ...(input.audience ? { audience: input.audience } : {}),
     status: "open",
     messages: [{ role: "user", text: input.text, ts: now }],
     createdAt: now,
@@ -135,6 +156,20 @@ export function toggleKind(thread: Thread): void {
   thread.kind = thread.kind === "question" ? "fix" : "question"
   if (thread.status === "answered" || thread.status === "resolved") thread.status = "open"
   thread.updatedAt = Date.now()
+}
+
+export function threadAudience(thread: Thread): Audience {
+  return thread.audience ?? "ai"
+}
+
+export function toggleAudience(thread: Thread): void {
+  thread.audience = threadAudience(thread) === "ai" ? "author" : "ai"
+  if (thread.status === "answered") thread.status = "open"
+  thread.updatedAt = Date.now()
+}
+
+export function openThreadsFor(state: ReviewState, audience: Audience): Thread[] {
+  return openThreads(state).filter((thread) => threadAudience(thread) === audience)
 }
 
 export function removeThread(state: ReviewState, id: string): void {

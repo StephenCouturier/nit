@@ -25,6 +25,7 @@ export const DEFAULT_KEYS = {
   resolve: ["x"],
   delete: ["d"],
   send: ["F"],
+  post: ["P"],
   split: ["\\"],
   lineNumbers: ["#"],
   search: ["/"],
